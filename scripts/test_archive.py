@@ -64,7 +64,7 @@ with patch.object(roll, 'listed_cycles', return_value={stamp(last-STEP)}):
         output = {}
         with patch.object(roll, 'snapshot', return_value=(roll.HERE, sha, site)), \
                 patch.object(roll, 'entries', return_value=recent), \
-                patch.object(roll.model_feed, 'inspect', return_value=dict(old=dict(run=run), pending=changed, changed=changed)), \
+                patch.object(roll.model_feed, 'inspect', return_value=dict(old=dict(run=stamp(last)), pending=changed, changed=changed)), \
                 patch.object(roll, 'output', side_effect=output.__setitem__), patch.dict(os.environ, GITHUB_SHA='c', GITHUB_EVENT_NAME='schedule'):
             roll.plan(False)
         assert output['changed'] and bool(output['gaps']) != changed
@@ -77,6 +77,88 @@ with patch.object(roll, 'listed_cycles', return_value={stamp(last-STEP)}):
     with patch.object(roll, 'site_size', return_value=900_000_000):
         assert roll.backfill(recent, site, True)
 
+
+# The second wave must wait for the exact first publication, even if
+# it is still missing after eight reads. An unrelated release never wins.
+stale = serialize(dict(version=1, key=KEY, files={}))
+published_index = serialize(dict(version=1, key=KEY, files={}, commit='c'))
+with patch.dict(os.environ, PHASE='finish'), patch.object(roll.time, 'sleep'), \
+        patch.object(roll, 'read', side_effect=[stale]*9 + [published_index]):
+    assert roll.snapshot(digest(published_index))[1] == digest(published_index)
+with patch.dict(os.environ, PHASE='finish'), patch.object(roll.time, 'sleep'), \
+        patch.object(roll, 'read', return_value=stale):
+    try:
+        roll.snapshot(digest(published_index))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('Mismatched release accepted')
+
+# A skipped cycle must displace older history, including at full capacity.
+from contextlib import nullcontext
+head, hole, old, tail = [stamp(last - i * STEP) for i in range(4)]
+full = dict(site, atCapacity=1, files={'data/sample': {'bytes': 928_777_709}})
+with (patch.object(roll, 'listed_cycles', return_value={hole, old, tail}) if KEY == 'gsm' else nullcontext()):
+    for bulk in (False, True):
+        assert roll.backfill({head: {}, old: {}}, full, bulk) == [hole]
+        assert roll.backfill({head: {}, tail: {}}, full, bulk) == [hole, old]
+        assert roll.backfill({head: {}, hole: {}}, full, bulk) == []
+    # A fresh jump from an older complete forecast must repair its gap now.
+    output = {}
+    state = dict(old=dict(run=old), native=dict(run=head), pending=True, changed=True)
+    with patch.object(roll, 'snapshot', return_value=(roll.HERE, sha, full)), \
+            patch.object(roll, 'entries', return_value={old: {}, tail: {}}), \
+            patch.object(roll.model_feed, 'inspect', return_value=state), \
+            patch.object(roll, 'output', side_effect=output.__setitem__), patch.dict(os.environ, GITHUB_SHA='c'):
+        roll.plan(False)
+    assert output['changed'] and output['gaps'] == [hole]
+
+if KEY == 'gsm':
+    import seed
+    spatial = dict(reference_time=hole, completed=True, variables=['sample'],
+                   valid_times=seed.prepared_times(KEY, checked_run(hole)))
+    with patch.object(roll, 'listed_cycles', return_value=set()), patch.object(seed, 'fetch', return_value=serialize(spatial)):
+        assert roll.backfill({head: {}, old: {}}, full, False) == [hole]
+        spatial['completed'] = False
+        seed.fetch.return_value = serialize(spatial)
+        assert not roll.backfill({head: {}, old: {}}, full, False)
+    spatial['completed'] = True
+    with patch.object(seed, 'fetch', side_effect=[HTTPError('archive', 404, 'Absent', None, None), serialize(spatial)]):
+        assert seed._plan(KEY, hole)['times'] == spatial['valid_times']
+
+# Execute the real sorting, budget and packaging path with tiny stand-ins.
+# No smaller, older forecast may slip past the first one that does not fit.
+for complete in (False, True):
+    with TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as tmp:
+        work = Path(tmp)
+        model = dict(run=head)
+        indices = {f'prepared-{KEY}.json': serialize(dict(version=1, models={KEY: model})),
+                   f'columns-{KEY}.json': b'{}'}
+        def sample_row(value, folder):
+            raw = value.encode() * (3000 if value == old else 1)
+            for name, data in indices.items():
+                (folder / name).write_bytes(data)
+            return (dict(run=value, maps=digest(indices[f'prepared-{KEY}.json']),
+                         columns=digest(indices[f'columns-{KEY}.json'])),
+                    {**{name.split('-')[0] + '-' + digest(data) + '.json': data
+                        for name, data in indices.items()}, 'prepared-' + digest(raw) + '.bin': raw})
+
+        (work / 'active').mkdir()
+        for value in (hole, head):
+            (work / 'seed' / checked_run(value).strftime('%Y%m%d%H')).mkdir(parents=True)
+        published = {}
+        with patch.dict(os.environ, PHASE='first', EXPECTED=sha, GITHUB_SHA='a'*40), \
+                patch.object(roll, 'snapshot', return_value=(roll.HERE, sha, site)), \
+                patch.object(roll, 'entries', return_value={old: {}, tail: {}}), \
+                patch.object(roll.model_feed, 'build', return_value=(dict(indices), model, complete, False)), \
+                patch.object(roll, 'restore'), patch.object(roll, 'verified', side_effect=sample_row), \
+                patch.object(roll, 'pack', side_effect=lambda path, items: published.update(items)), \
+                patch.object(roll, 'output'), patch.object(roll, 'LIMIT', 30_720):
+            roll.build(work)
+        assert list(catalog(published['runs.json'])) == ([head, hole] if complete else [hole])
+        assert roll.prepared_json(published['release.json'])['atCapacity'] == 1
+        if not complete:
+            assert roll.prepared_json(published[f'data/prepared-{KEY}.json'])['previousRun'] == hole
 
 # The active run shares blocks with history. Check accounting with aliases,
 # an exact rejection at the limit, and space for a smaller older cycle.

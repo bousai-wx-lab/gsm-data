@@ -64,7 +64,8 @@ def read(url, limit, expected=None):
         raise ValueError('Invalid asset')
     for attempt in range(3):
         try:
-            target = url + ('?retry=' + str(attempt) if attempt else '')
+            sep = '&' if '?' in url else '?'
+            target = url + (sep + 'retry=' + str(attempt) if attempt else '')
             with urlopen(Request(target, headers={'Cache-Control': 'no-cache'}), timeout=40) as r:
                 if r.geturl() != target or r.status != 200:
                     raise ValueError('Unexpected response')
@@ -108,9 +109,13 @@ def inspect_pair(maps, cols, expected=None):
 
 def snapshot(expected=None):
     '''Use our own last successful publication, never an empty data set.'''
-    for attempt in range(8):
+    # A successful Pages deployment may still serve the earlier catalog.
+    # Allow one cache lifetime between waves, never accept another snapshot.
+    attempts = 25 if expected and os.environ.get('PHASE') == 'finish' else 8
+    for attempt in range(attempts):
         try:
-            raw = read(HERE + 'release.json', INVENTORY_LIMIT)
+            suffix = f'?snapshot={expected}-{attempt}' if expected and attempt else ''
+            raw = read(HERE + 'release.json' + suffix, INVENTORY_LIMIT)
             site = HERE
         except HTTPError as error:
             # Migrate once, only while the original verified release is live.
@@ -126,7 +131,8 @@ def snapshot(expected=None):
             raise ValueError('Unexpected data site')
         if not expected or digest(raw) == expected:
             return site, digest(raw), index
-        time.sleep(5)
+        if attempt + 1 < attempts:
+            time.sleep(min(30, 5 * (attempt + 1)) if attempts > 8 else 5)
     raise ValueError('Unexpected deployment while building')
 
 
@@ -158,7 +164,15 @@ def entries(index, site):
     if site == VIEWER:
         return live()
     ref = index['files']['runs.json']
-    return catalog(read(HERE + 'runs.json', CATALOG_LIMIT, hashed(ref['sha256'])))
+    expected = hashed(ref['sha256'])
+    for attempt in range(5):
+        try:
+            suffix = f'?catalog={expected}-{attempt}' if attempt else ''
+            return catalog(read(HERE + 'runs.json' + suffix, CATALOG_LIMIT, expected))
+        except ValueError:
+            if attempt == 4:
+                raise
+            time.sleep(10)
 
 
 def refs(m, c):
@@ -325,26 +339,48 @@ def listed_cycles(start):
         return set()
 
 
-def backfill(previous, index, bulk):
+def backfill(previous, index, bulk, head=None, extend=True):
+    # A skipped run replaces older blocks: it does not need spare room in
+    # the old site. Include jumps since the last completed publication.
+    start = checked_run(max(head or max(previous), max(previous)))
+    oldest = checked_run(min(previous))
+    now = datetime.now(timezone.utc)
+    gaps = []
+    for step in range(1, COUNT):
+        dt = start - step * STEP
+        if dt <= oldest or now - dt > WINDOW:
+            break
+        run = stamp(dt)
+        if run not in previous:
+            gaps.append(run)
+
     size = site_size(index)
-    if size > TARGET or index.get('atCapacity') and not bulk:
+    can_extend = extend and size <= TARGET and (bulk or not index.get('atCapacity'))
+    available = listed_cycles(start) if gaps or can_extend else set()
+    # Recent spatial runs can be complete before the series archive lists them.
+    from seed import spatial_ready
+    gaps = [run for run in gaps if run in available or
+            (now - checked_run(run) < timedelta(days=6) and spatial_ready(run))]
+    if gaps:
+        # Bound a catch-up after an outage. Never prefer a tail extension
+        # over a hole between two available forecasts.
+        return gaps[:40 if KEY == 'gsm' else 14]
+    if not can_extend:
         return []
+
     used = archive_size([len(serialize(index)), *(i['bytes'] for i in index['files'].values())])
-    start = checked_run(max(previous))
-    available = listed_cycles(start)
     planned = []
     cap = (COUNT if KEY == 'gsm' else 14) if bulk else (4 if KEY == 'gsm' else 1)
     for step in range(1, COUNT):
-        dt = start - step * STEP
-        if datetime.now(timezone.utc) - dt > WINDOW:
+        dt = oldest - step * STEP
+        if now - dt > WINDOW or start - dt >= COUNT * STEP:
             break
         run = stamp(dt)
-        if run in previous or run not in available:
+        if run not in available:
             continue
         estimate = estimates(dt)
-        # One shorter run may fit after a longer one was too large.
         if used + estimate * .95 >= LIMIT:
-            continue
+            break
         planned.append(run)
         size += estimate
         used += estimate + (100_000 if KEY == 'gsm' else 500_000)
@@ -360,9 +396,10 @@ def plan(fill):
     fresh = state['changed']
     rollout = index['commit'] != os.environ['GITHUB_SHA']
     bulk = fill or rollout and os.environ.get('GITHUB_EVENT_NAME') == 'push'
-    # Regular new forecasts never wait for a history job. A one-time import
-    # re-reads the newest source after the workers finish.
-    missing = backfill(previous, index, bulk) if bulk or not fresh else []
+    # The incoming run is built by the live pipeline. Repair earlier
+    # skipped runs even on the same invocation as a new arrival.
+    head = (state.get('native') or state['old'])['run']
+    missing = backfill(previous, index, bulk, head, extend=bulk or not fresh)
     width = 10 if KEY == 'gsm' else 1
     groups = [','.join(missing[i:i+width]) for i in range(0, len(missing), width)]
     print('Latest', KEY, state['old']['run'], 'pending', state['pending'],
@@ -490,8 +527,8 @@ def build(work):
     entries_out, files = {}, {}
     staged = work / 'stage'
     staged.mkdir()
-    # Keep the newest eligible cycles first. A large older cycle may be
-    # skipped if a still older, shorter initialization can fit instead.
+    # The active forecast is authoritative even if the source changed
+    # between planning and building. Only import strictly earlier cycles.
     seeds = {}
     folder = work / 'seed'
     if folder.is_dir():
@@ -499,9 +536,10 @@ def build(work):
             if not re.fullmatch('[0-9]{10}', child.name) or child.is_symlink() or not child.is_dir():
                 raise ValueError('Unexpected imported cycle')
             dt = datetime.strptime(child.name, '%Y%m%d%H').replace(tzinfo=timezone.utc)
-            seeds[stamp(dt)] = child
-    if seeds and max(seeds) >= max(previous):
-        raise ValueError('Backfill cannot advance the live forecast')
+            candidate = stamp(dt)
+            checked_run(candidate)
+            if candidate < run and candidate not in previous:
+                seeds[candidate] = child
 
     budget = None
     limited = False
@@ -530,8 +568,10 @@ def build(work):
         if not budget.accept(row, assets):
             if not entries_out:
                 raise ValueError('The latest verified forecast cannot fit')
+            # Stop at the first size rejection. Skipping to a shorter,
+            # older run would create a hole in the retained history.
             limited = True
-            continue
+            break
         entries_out[stamp_text] = row
         files.update(assets)
         out = staged / name

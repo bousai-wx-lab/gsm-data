@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
 
 import ifs_upper
 import point_blocks
@@ -27,7 +28,12 @@ def _plan(key, run):
         # Historical data_run has one file per variable and no completed flag.
         # Require every native forecast time and input before reading the grids.
         url = f'{ARCHIVE}/{MODELS[key][0]}/{start:%Y/%m/%d/%H00Z}/meta.json'
-        item = json.loads(fetch(url, 150_000))
+        try:
+            item = json.loads(fetch(url, 150_000))
+        except HTTPError as error:
+            if error.code not in (403, 404):
+                raise
+            return spatial_plan(key, run, start, times)
         required = {name for name, *_ in surface_fields(key).values() if name}
         required.add('precipitation')
         required.update(f'{name}_{level}hPa' for level in UPPER[key][3]
@@ -38,6 +44,19 @@ def _plan(key, run):
             raise ValueError('Incomplete GSM archive')
         cells = point_blocks.point_cells(point_blocks.grid_for(key, True))
         return dict(run=run, times=times, complete=True, gsmCells=cells)
+    return spatial_plan(key, run, start, times)
+
+
+def spatial_ready(run):
+    try:
+        start = instant(run)
+        spatial_plan('gsm', run, start, prepared_times('gsm', start))
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def spatial_plan(key, run, start, times):
     metadata = []
     for domain in DATASETS[key]:
         url = f'{SOURCE}/{domain}/{start:%Y/%m/%d/%H00Z}/meta.json'
@@ -80,7 +99,7 @@ def _build(key, plan, work):
         columns = job.result() if job else None
 
     payload = {}
-    if key == 'gsm' and not (work / jma_filename(key, start)).is_file():
+    if 'gsmCells' in plan and not (work / jma_filename(key, start)).is_file():
         raise ValueError('Missing regional GSM samples')
     if key in MODELS:
         # The JMA reader only needs the native upper timeline for this selection.

@@ -27,20 +27,20 @@
     },
     {
       "path": "scripts/roll.py",
-      "bytes": 23510,
-      "sha256": "edd46163e7254795aa52884dc4398b32285b44305bcf51b3bfd1558ba337d27e",
+      "bytes": 25397,
+      "sha256": "7b5b83f4e6295d82c04b74c52e4c35210b3b3b27f0f817ae9a06458c1009f2b5",
       "mime_type": "text/x-python"
     },
     {
       "path": "scripts/seed.py",
-      "bytes": 5799,
-      "sha256": "58ca7af9154f893007a764fe27cb2770c886fd010dd03c5a5d27514d1a2a3c49",
+      "bytes": 6337,
+      "sha256": "a9c6a712adfd48581a8e5e57a0f362a268a78df7f1e4ffdf2e12f64bc687432b",
       "mime_type": "text/x-python"
     },
     {
       "path": "scripts/test_archive.py",
-      "bytes": 5936,
-      "sha256": "dd25905d667e7c1674ed0159c598f4bb1631cbde19a8ecaa98bdf69f766fd2e6",
+      "bytes": 10916,
+      "sha256": "fcbe969c86b0a05dbcb4dc1103ce112893468d04eded9959bc8099321f31fd13",
       "mime_type": "text/x-python"
     }
   ]
