@@ -1,0 +1,47 @@
+{
+  "tool_slug": "gsm-data",
+  "files": [
+    {
+      "path": ".github/workflows/privacy-gate.yml",
+      "bytes": 8076,
+      "sha256": "3a58f4050796e59a2e1e5de301bff9a0aca317ffa971f45bfea4ed41b26bc634",
+      "mime_type": "application/yaml"
+    },
+    {
+      "path": "index.html",
+      "bytes": 1059,
+      "sha256": "5d11428ff880fab16586f0b90009be0189117a601a65c25d5b0e67cccf7ddf88",
+      "mime_type": "text/html"
+    },
+    {
+      "path": "release-allowlist.json",
+      "bytes": 958,
+      "sha256": "b862ae4c00290896d91aaa0ae61782a1a20016e80aaa23ba06656c6e698dfce9",
+      "mime_type": "application/json"
+    },
+    {
+      "path": "scripts/privacy_gate.py",
+      "bytes": 29404,
+      "sha256": "f3394284175b926bea6a4089267a47bf9ca8d969f368631cb320e6213dd47afa",
+      "mime_type": "text/x-python"
+    },
+    {
+      "path": "scripts/roll.py",
+      "bytes": 11884,
+      "sha256": "ba26df1c7d1d9b75fcabb3d29f50ade4e30b0d130f8eef63dceb0e4f8c4727c2",
+      "mime_type": "text/x-python"
+    },
+    {
+      "path": "scripts/seed.py",
+      "bytes": 4568,
+      "sha256": "ce72944c5ea8033b35f84b2a620068cbc76ec03e8ed1784e2aa433b88f53a774",
+      "mime_type": "text/x-python"
+    },
+    {
+      "path": "scripts/test_archive.py",
+      "bytes": 1100,
+      "sha256": "7caf6c8c72863c38d71c67caf535029d2bfea8425eb6e965c9bf349d01cd9f67",
+      "mime_type": "text/x-python"
+    }
+  ]
+}

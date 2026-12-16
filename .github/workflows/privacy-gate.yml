@@ -1,0 +1,211 @@
+name: Model data for Weather Model Viewer
+on:
+  push:
+    branches: [main, 'release/**']
+  schedule:
+    - cron: '7-59/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      fill:
+        type: boolean
+        description: Prepare missing forecast cycles in the last day
+        default: false
+      safety_failure_test:
+        type: boolean
+        description: Test an unlisted harmless file
+        default: false
+permissions: {}
+concurrency:
+  group: archive-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+jobs:
+  verify-public-surface:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - if: github.event_name == 'workflow_dispatch' && inputs.safety_failure_test
+        run: touch publication-block-test.txt
+      - run: python3 -B scripts/privacy_gate.py
+
+  plan:
+    needs: verify-public-surface
+    if: github.ref == 'refs/heads/main' && !github.event.repository.private
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      gaps: ${{ steps.plan.outputs.gaps }}
+      changed: ${{ steps.plan.outputs.changed }}
+      previous: ${{ steps.plan.outputs.previous }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: bousai-wx-lab/weather-model-viewer
+          ref: b75fe28a6981c050951014a3edc7df0129e69261
+          path: viewer
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        working-directory: viewer
+        env:
+          FILL: ${{ inputs.fill }}
+        run: python3 -B ../scripts/roll.py plan
+
+  prepare-history:
+    needs: plan
+    if: needs.plan.outputs.gaps != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        cycle: ${{ fromJSON(needs.plan.outputs.gaps) }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: bousai-wx-lab/weather-model-viewer
+          ref: b75fe28a6981c050951014a3edc7df0129e69261
+          path: viewer
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Install verified numerical readers
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/env"
+          "$RUNNER_TEMP/env/bin/python" -m pip --disable-pip-version-check --no-cache-dir install --require-hashes --no-deps --only-binary=:all: -r viewer/scripts/requirements.txt >/dev/null
+      - name: Prepare missing forecast
+        working-directory: viewer
+        env:
+          CYCLE: ${{ matrix.cycle }}
+        run: |
+          if ! ldconfig -p | awk '$1 == "libaec.so.0" { found=1 } END { exit !found }'; then
+            sudo apt-get -qq update && sudo apt-get -qq install -y libaec0
+          fi
+          "$RUNNER_TEMP/env/bin/python" -B ../scripts/roll.py seed "$CYCLE"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: history-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/weather/seed/
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
+
+  build-pages-artifact:
+    needs: [verify-public-surface, plan, prepare-history]
+    if: >-
+      ${{ !cancelled() && needs.verify-public-surface.result == 'success' &&
+          (startsWith(github.ref, 'refs/heads/release/') ||
+           (needs.plan.result == 'success' && needs.plan.outputs.changed == 'true' &&
+           (needs.prepare-history.result == 'skipped' || needs.prepare-history.result == 'success'))) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      built: ${{ steps.build.outputs.snapshot }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: bousai-wx-lab/weather-model-viewer
+          ref: b75fe28a6981c050951014a3edc7df0129e69261
+          path: viewer
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Install verified numerical readers
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/env"
+          "$RUNNER_TEMP/env/bin/python" -m pip --disable-pip-version-check --no-cache-dir install --require-hashes --no-deps --only-binary=:all: -r viewer/scripts/requirements.txt >/dev/null
+      - name: Test catalog and archive layout
+        working-directory: viewer
+        run: "$RUNNER_TEMP/env/bin/python -B ../scripts/test_archive.py"
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: ${{ runner.temp }}/weather/stored
+          key: archive-v1-${{ needs.plan.outputs.previous }}
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        if: needs.prepare-history.result == 'success'
+        with:
+          pattern: history-*-${{ github.run_id }}-${{ github.run_attempt }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/weather/seed
+      - id: build
+        if: github.ref == 'refs/heads/main'
+        working-directory: viewer
+        env:
+          EXPECTED: ${{ needs.plan.outputs.previous }}
+        run: |
+          "$RUNNER_TEMP/env/bin/python" -B ../scripts/roll.py build
+          cd "$RUNNER_TEMP/weather"
+          if test -d stored; then mv stored previous; fi
+          mv stage stored
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: steps.build.outputs.snapshot != ''
+        with:
+          name: pages-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/weather/artifact.tar
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        if: steps.build.outputs.snapshot != '' && steps.build.outputs.snapshot != needs.plan.outputs.previous
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/weather/stored
+          key: archive-v1-${{ steps.build.outputs.snapshot }}
+
+  deploy-pages:
+    needs: [verify-public-surface, build-pages-artifact]
+    if: >-
+      ${{ !cancelled() && needs.verify-public-surface.result == 'success' &&
+          needs.build-pages-artifact.result == 'success' && needs.build-pages-artifact.outputs.built != '' &&
+          github.ref == 'refs/heads/main' && !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Require current main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')" = "$GITHUB_SHA"
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346
+        with:
+          artifact_name: pages-${{ github.run_id }}-${{ github.run_attempt }}

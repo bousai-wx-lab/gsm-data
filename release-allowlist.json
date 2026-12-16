@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "tool_slug": "gsm-data",
+  "allowed_files": [
+    ".github/workflows/privacy-gate.yml",
+    "index.html",
+    "release-allowlist.json",
+    "release-manifest.json",
+    "scripts/privacy_gate.py",
+    "scripts/roll.py",
+    "scripts/seed.py",
+    "scripts/test_archive.py"
+  ],
+  "allowed_external_hosts": [
+    "bousai-wx-lab.github.io",
+    "github.com",
+    "creativecommons.org",
+    "registry.opendata.aws"
+  ],
+  "allowed_browser_api_fragments": {},
+  "allowed_binary_assets": [],
+  "allowed_historical_binary_assets": [],
+  "allowed_git_identities": [
+    {
+      "name": "nature-wx-lab",
+      "email": "289840956+nature-wx-lab@users.noreply.github.com"
+    }
+  ],
+  "allowed_remote_urls": [
+    "https://github.com/bousai-wx-lab/gsm-data",
+    "https://github.com/bousai-wx-lab/gsm-data.git"
+  ],
+  "max_file_bytes": 100000,
+  "required_checkout_sha": "11d5960a326750d5838078e36cf38b85af677262",
+  "large_text_files": {}
+}
