@@ -49,22 +49,34 @@ from forecast import stamp
 last = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)
 recent = {stamp(last): rows[run]}
 site = {'commit': 'c', 'files': {'data/sample': {'bytes': 12_000_000}}}
-for changed in (True, False):
-    output = {}
-    with patch.object(roll, 'snapshot', return_value=(roll.HERE, sha, site)), \
-            patch.object(roll, 'entries', return_value=recent), \
-            patch.object(roll.model_feed, 'inspect', return_value=dict(old=dict(run=run), pending=changed, changed=changed)), \
-            patch.object(roll, 'output', side_effect=output.__setitem__), patch.dict(os.environ, GITHUB_SHA='c', GITHUB_EVENT_NAME='schedule'):
-        roll.plan(False)
-    assert output['changed'] and bool(output['gaps']) != changed
-    if not changed:
-        assert output['gaps'][0].split(',')[0] == stamp(last - STEP)
+first = stamp(last-2*STEP)
+day = (last-2*STEP).strftime('%Y/%m/%d/%H00Z/')
+sample = ('<ListBucketResult><IsTruncated>false</IsTruncated><CommonPrefixes>'
+          '<Prefix>data_run/jma_gsm/' + day + '</Prefix></CommonPrefixes></ListBucketResult>').encode()
+with patch.object(roll, 'get', return_value=sample):
+    assert roll.listed_cycles(last) == {first}
+    assert roll.backfill(recent, site, True) == [first]
+with patch.object(roll, 'get', side_effect=OSError):
+    assert roll.backfill(recent, site, True) == []
 
-assert not roll.backfill(recent, dict(site, atCapacity=1), False)
-with patch.object(roll, 'site_size', return_value=900_000_001):
-    assert not roll.backfill(recent, site, True)
-with patch.object(roll, 'site_size', return_value=900_000_000):
-    assert roll.backfill(recent, site, True)
+with patch.object(roll, 'listed_cycles', return_value={stamp(last-STEP)}):
+    for changed in (True, False):
+        output = {}
+        with patch.object(roll, 'snapshot', return_value=(roll.HERE, sha, site)), \
+                patch.object(roll, 'entries', return_value=recent), \
+                patch.object(roll.model_feed, 'inspect', return_value=dict(old=dict(run=run), pending=changed, changed=changed)), \
+                patch.object(roll, 'output', side_effect=output.__setitem__), patch.dict(os.environ, GITHUB_SHA='c', GITHUB_EVENT_NAME='schedule'):
+            roll.plan(False)
+        assert output['changed'] and bool(output['gaps']) != changed
+        if not changed:
+            assert output['gaps'][0].split(',')[0] == stamp(last - STEP)
+
+    assert not roll.backfill(recent, dict(site, atCapacity=1), False)
+    with patch.object(roll, 'site_size', return_value=900_000_001):
+        assert not roll.backfill(recent, site, True)
+    with patch.object(roll, 'site_size', return_value=900_000_000):
+        assert roll.backfill(recent, site, True)
+
 
 # The active run shares blocks with history. Check accounting with aliases,
 # an exact rejection at the limit, and space for a smaller older cycle.

@@ -5,6 +5,8 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlencode, urlsplit
+from xml.etree import ElementTree as ET
 from urllib.request import Request, urlopen
 import json
 import os
@@ -15,7 +17,7 @@ import tarfile
 import time
 
 sys.path.insert(0, str(Path.cwd() / 'scripts'))
-from forecast import instant, stamp
+from forecast import ARCHIVE, MODELS, get, instant, stamp
 from package_pages import prepared_json, prepared_assets
 from point_blocks import point_assets
 from update_maps import fully_prepared
@@ -298,12 +300,38 @@ def estimates(start):
             'ecmwf': 158_000_000 if long else 110_000_000}[KEY]
 
 
+def listed_cycles(start):
+    # The source has gaps. A missing group of cycles must not starve older
+    # complete forecasts or trigger the same empty jobs every five minutes.
+    bucket = urlsplit(ARCHIVE)
+    domain = MODELS[KEY][0]
+    prefix = bucket.path.strip('/') + '/' + domain + '/'
+    query = urlencode({'list-type': 2, 'delimiter': 'Z/', 'prefix': prefix,
+                       'start-after': prefix + (start - WINDOW).strftime('%Y/%m/%d/')})
+    url = bucket._replace(path='/', query=query).geturl()
+    try:
+        root = ET.fromstring(get(url, 400_000))
+        if (root.tag.rsplit('}', 1)[-1] != 'ListBucketResult'
+                or root.findtext('{*}IsTruncated') != 'false'):
+            raise ValueError('Incomplete catalog')
+        result = set()
+        for node in root.findall('{*}CommonPrefixes/{*}Prefix'):
+            text = node.text or ''
+            if text.startswith(prefix) and re.fullmatch(r'\d{4}/\d{2}/\d{2}/(?:00|06|12|18)00Z/', text[len(prefix):]):
+                result.add(stamp(datetime.strptime(text[len(prefix):], '%Y/%m/%d/%H%MZ/').replace(tzinfo=timezone.utc)))
+        return result
+    except (OSError, ET.ParseError, ValueError):
+        print('Archive list unavailable; keep the current verified history')
+        return set()
+
+
 def backfill(previous, index, bulk):
     size = site_size(index)
     if size > TARGET or index.get('atCapacity') and not bulk:
         return []
     used = archive_size([len(serialize(index)), *(i['bytes'] for i in index['files'].values())])
     start = checked_run(max(previous))
+    available = listed_cycles(start)
     planned = []
     cap = (COUNT if KEY == 'gsm' else 14) if bulk else (4 if KEY == 'gsm' else 1)
     for step in range(1, COUNT):
@@ -311,7 +339,7 @@ def backfill(previous, index, bulk):
         if datetime.now(timezone.utc) - dt > WINDOW:
             break
         run = stamp(dt)
-        if run in previous:
+        if run in previous or run not in available:
             continue
         estimate = estimates(dt)
         # One shorter run may fit after a longer one was too large.
