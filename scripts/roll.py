@@ -85,12 +85,8 @@ def catalog(raw):
 
 
 def live():
-    try:
-        return catalog(read(HERE + 'runs.json', 8192))
-    except HTTPError as exc:
-        if exc.code != 404:
-            raise
-        return {}
+    # All four catalogs are now live. A missing response must not discard history.
+    return catalog(read(HERE + 'runs.json', 8192))
 
 
 def inspect_pair(maps, cols, expected=None):
@@ -231,14 +227,17 @@ def plan(fill):
         raise ValueError('No verified completed initialization')
     wanted = targets(current, previous)
     missing = [r for r in wanted if r not in current and r not in previous]
-    # Manual initial import, then only catch up genuinely missed cycles.
-    gaps = missing if fill else [r for r in missing if previous and r > min(previous)][:1]
     changed = any(previous.get(r, {}).get('maps') != digest(m)
                   or previous.get(r, {}).get('columns') != digest(c)
                   for r, (m, c) in current.items() if r in wanted)
+    # On regular runs, publish new data first. If an older cycle is unavailable
+    # it must never become a prerequisite for publishing the next forecast.
+    gaps = missing if fill else ([] if changed else missing[:1])
+    page_changed = (os.environ.get('GITHUB_EVENT_NAME') == 'push'
+                    and read(HERE, 20000) != (ROOT / 'index.html').read_bytes())
     print('Available', KEY, list(current), 'retained', list(previous), 'needed', gaps)
     output('gaps', gaps)
-    output('changed', bool(changed or gaps or os.environ['GITHUB_EVENT_NAME'] == 'push'))
+    output('changed', bool(changed or gaps or page_changed))
     output('previous', digest(serialize(previous)))
 
 

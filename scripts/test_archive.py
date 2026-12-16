@@ -27,3 +27,24 @@ for invalid in ([rows[run], rows[run]], [dict(rows[run], maps='wrong')], [dict(r
         pass
     else:
         raise AssertionError('Invalid catalog')
+
+# A missed archive cycle cannot block the next source update.
+from unittest.mock import patch
+from urllib.error import HTTPError
+import roll
+
+with patch.object(roll, 'read', side_effect=HTTPError(roll.HERE, 404, 'Unavailable', None, None)):
+    try:
+        roll.live()
+    except HTTPError:
+        pass
+    else:
+        raise AssertionError('Existing catalog was reset')
+for current, expected in [({run: (payload, payload)}, []), ({}, [wanted[1]])]:
+    old = {wanted[2]: dict(rows[run], run=wanted[2])} if current else rows
+    output = {}
+    with patch.object(roll, 'live', return_value=old), patch.object(roll, 'sources', return_value=current), \
+            patch.object(roll, 'output', side_effect=output.__setitem__), \
+            patch.dict(os.environ, GITHUB_EVENT_NAME='schedule'):
+        roll.plan(False)
+    assert output['gaps'] == expected and output['changed']
