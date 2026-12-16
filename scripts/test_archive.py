@@ -62,3 +62,16 @@ with patch.object(roll, 'read', return_value=serialize(dict(version=1, key='wron
         raise AssertionError('Cross-model snapshot accepted')
 assert roll.archive_size([roll.LIMIT]) > roll.LIMIT
 assert roll.archive_size([roll.LIMIT - 100000]) < roll.LIMIT
+
+if KEY == 'ecmwf':
+    name = 'ifs-2026121518-wind_u_component_850hPa.om'
+    items = package_data(rows, {}, {name: payload}, 'a' * 40)
+    with patch.object(roll, 'read', return_value=payload):
+        read = roll.reader(roll.HERE, roll.prepared_json(items['release.json']))
+        assert read(name, 100) == payload
+        try:
+            read('../' + name, 100)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Unexpected path')

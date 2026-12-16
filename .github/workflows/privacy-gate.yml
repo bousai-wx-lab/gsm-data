@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: bousai-wx-lab/weather-model-viewer
-          ref: 3c58f5508de5555452e2836b7f826fb5654a6be5
+          ref: 9e2988097ff812f93080ff549096c0fcdaca8d8b
           path: viewer
           fetch-depth: 0
           persist-credentials: false
@@ -85,7 +85,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: bousai-wx-lab/weather-model-viewer
-          ref: 3c58f5508de5555452e2836b7f826fb5654a6be5
+          ref: 9e2988097ff812f93080ff549096c0fcdaca8d8b
           path: viewer
           fetch-depth: 0
           persist-credentials: false
@@ -135,7 +135,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: bousai-wx-lab/weather-model-viewer
-          ref: 3c58f5508de5555452e2836b7f826fb5654a6be5
+          ref: 9e2988097ff812f93080ff549096c0fcdaca8d8b
           path: viewer
           fetch-depth: 0
           persist-credentials: false
@@ -239,7 +239,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: bousai-wx-lab/weather-model-viewer
-          ref: 3c58f5508de5555452e2836b7f826fb5654a6be5
+          ref: 9e2988097ff812f93080ff549096c0fcdaca8d8b
           path: viewer
           fetch-depth: 0
           persist-credentials: false

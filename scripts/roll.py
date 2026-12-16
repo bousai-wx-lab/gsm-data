@@ -28,6 +28,7 @@ HERE = HOST + KEY + '-data/'
 VIEWER = HOST + 'weather-model-viewer/'
 ROOT = Path(__file__).resolve().parents[1]
 LIMIT = 995_000_000
+OBJECT = re.compile(r'(?:[a-zA-Z0-9-]+\.(?:json|bin)|ifs-[0-9]{10}-[a-z_]+_[0-9]{2,4}hPa\.om)')
 
 
 def serialize(x):
@@ -124,7 +125,7 @@ def snapshot(expected=None):
 
 def reader(site, index, cache=None):
     def previous(name, limit):
-        if not re.fullmatch(r'[a-zA-Z0-9-]+\.(?:json|bin|om)', name):
+        if not OBJECT.fullmatch(name):
             raise ValueError('Invalid object name')
         ref = index['files'].get('data/' + name)
         if not ref:
@@ -229,7 +230,7 @@ def package_data(entries, files, live_files, commit):
     # The active map, its previous selection and the history share objects.
     # Only validated outputs of the model builder may enter this mapping.
     for name, raw in live_files.items():
-        if not re.fullmatch(r'[a-zA-Z0-9-]+\.(?:json|om|bin)', name):
+        if not OBJECT.fullmatch(name):
             raise ValueError('Invalid live name')
         if items.setdefault('data/' + name, raw) != raw:
             raise ValueError('Conflicting data')
