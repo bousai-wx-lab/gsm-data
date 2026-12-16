@@ -2,7 +2,7 @@
 from pathlib import Path
 import os
 from tempfile import TemporaryDirectory
-from roll import catalog, digest, KEY, pack, serialize, targets, COUNT, STEP, checked_run
+from roll import package_data, catalog, digest, KEY, pack, serialize, targets, COUNT, STEP, checked_run
 
 run = '2026-12-15T12:00Z'
 payload = b'checked'
@@ -10,9 +10,12 @@ sha = digest(payload)
 rows = {run: dict(run=run, maps=sha, columns=sha)}
 with TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as tmp:
     target = Path(tmp) / 'sample.tar'
-    pack(target, rows, {'prepared-' + sha + '.bin': payload})
+    files = {'prepared-' + sha + '.bin': payload}
+    items = package_data(rows, files, files, 'a' * 40)
+    assert len(items) == 4
+    pack(target, items)
     try:
-        pack(target, rows, {'prepared-' + sha + '.bin': b'damaged'})
+        package_data(rows, {'prepared-' + sha + '.bin': b'damaged'}, {}, 'a' * 40)
     except ValueError:
         pass
     else:
@@ -28,7 +31,7 @@ for invalid in ([rows[run], rows[run]], [dict(rows[run], maps='wrong')], [dict(r
     else:
         raise AssertionError('Invalid catalog')
 
-# A missed archive cycle cannot block the next source update.
+# Only this model's verified deployment is a valid incremental source.
 from unittest.mock import patch
 from urllib.error import HTTPError
 import roll
@@ -40,11 +43,22 @@ with patch.object(roll, 'read', side_effect=HTTPError(roll.HERE, 404, 'Unavailab
         pass
     else:
         raise AssertionError('Existing catalog was reset')
-for current, expected in [({run: (payload, payload)}, []), ({}, [wanted[1]])]:
-    old = {wanted[2]: dict(rows[run], run=wanted[2])} if current else rows
+
+for changed, expected in [(True, []), (False, [wanted[1]])]:
     output = {}
-    with patch.object(roll, 'live', return_value=old), patch.object(roll, 'sources', return_value=current), \
-            patch.object(roll, 'output', side_effect=output.__setitem__), \
-            patch.dict(os.environ, GITHUB_EVENT_NAME='schedule'):
+    with patch.object(roll, 'snapshot', return_value=(roll.HERE, sha, {'commit': 'c'})), \
+            patch.object(roll, 'entries', return_value=rows), \
+            patch.object(roll.model_feed, 'inspect', return_value=dict(old=dict(run=run), pending=changed, changed=changed)), \
+            patch.object(roll, 'output', side_effect=output.__setitem__), patch.dict(os.environ, GITHUB_SHA='c'):
         roll.plan(False)
     assert output['gaps'] == expected and output['changed']
+
+with patch.object(roll, 'read', return_value=serialize(dict(version=1, key='wrong', files={}))):
+    try:
+        roll.snapshot()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('Cross-model snapshot accepted')
+assert roll.archive_size([roll.LIMIT]) > roll.LIMIT
+assert roll.archive_size([roll.LIMIT - 100000]) < roll.LIMIT
