@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sys
+import subprocess
 import tarfile
 import time
 
@@ -21,8 +22,12 @@ from update_maps import fully_prepared
 import model_feed
 
 KEY = 'gsm'
-COUNT = 8 if KEY == 'msm' else 4
-STEP = timedelta(hours=24 // COUNT)
+STEP = timedelta(hours=3 if KEY == 'msm' else 6)
+COUNT = 512
+TARGET = 900_000_000
+CATALOG_LIMIT = 128_000
+INVENTORY_LIMIT = 16_000_000
+WINDOW = timedelta(days=128 if KEY == 'gsm' else 6)
 HOST = 'https://bousai-wx-lab.github.io/'
 HERE = HOST + KEY + '-data/'
 VIEWER = HOST + 'weather-model-viewer/'
@@ -41,7 +46,7 @@ def digest(raw):
 
 def checked_run(run):
     dt = instant(run)
-    if stamp(dt) != run or dt.minute or dt.hour % (24 // COUNT) or dt > datetime.now(timezone.utc):
+    if stamp(dt) != run or dt.minute or dt.hour % (STEP.seconds // 3600) or dt > datetime.now(timezone.utc):
         raise ValueError('Invalid forecast initialization')
     return dt
 
@@ -87,7 +92,7 @@ def catalog(raw):
 
 def live():
     # All four catalogs are now live. A missing response must not discard history.
-    return catalog(read(HERE + 'runs.json', 8192))
+    return catalog(read(HERE + 'runs.json', CATALOG_LIMIT))
 
 
 def inspect_pair(maps, cols, expected=None):
@@ -103,7 +108,7 @@ def snapshot(expected=None):
     '''Use our own last successful publication, never an empty data set.'''
     for attempt in range(8):
         try:
-            raw = read(HERE + 'release.json', 1_250_000)
+            raw = read(HERE + 'release.json', INVENTORY_LIMIT)
             site = HERE
         except HTTPError as error:
             # Migrate once, only while the original verified release is live.
@@ -151,7 +156,7 @@ def entries(index, site):
     if site == VIEWER:
         return live()
     ref = index['files']['runs.json']
-    return catalog(read(HERE + 'runs.json', 8192, hashed(ref['sha256'])))
+    return catalog(read(HERE + 'runs.json', CATALOG_LIMIT, hashed(ref['sha256'])))
 
 
 def refs(m, c):
@@ -215,7 +220,7 @@ def restore(run, ref, path):
              get_index('columns-', ref['columns'], 900_000))
 
 
-def package_data(entries, files, live_files, commit):
+def package_data(entries, files, live_files, commit, limited=False):
     if not re.fullmatch('[a-f0-9]{40}', commit):
         raise ValueError('Invalid deployment revision')
     items = {'index.html': (ROOT / 'index.html').read_bytes(),
@@ -235,8 +240,8 @@ def package_data(entries, files, live_files, commit):
         if items.setdefault('data/' + name, raw) != raw:
             raise ValueError('Conflicting data')
     records = {name: dict(bytes=len(items[name]), sha256=digest(items[name])) for name in sorted(items)}
-    items['release.json'] = serialize(dict(version=1, key=KEY, commit=commit, files=records))
-    if len(items['release.json']) > 1_250_000:
+    items['release.json'] = serialize(dict(version=1, key=KEY, commit=commit, files=records, atCapacity=int(limited)))
+    if len(items['release.json']) > INVENTORY_LIMIT:
         raise ValueError('Inventory too large')
     return items
 
@@ -267,8 +272,9 @@ def pack(path, items):
     with tarfile.open(path, 'r:') as tar:
         if tar.getnames() != ['.', './data'] + ['./' + n for n in sorted(items)]:
             raise ValueError('Unexpected archive member')
+        members = {member.name: member for member in tar.getmembers()}
         for name, raw in items.items():
-            member = tar.getmember('./' + name)
+            member = members['./' + name]
             if not member.isfile() or member.size != len(raw) or tar.extractfile(member).read() != raw:
                 raise ValueError('Failed archive verification')
     print('Verified', KEY, len(catalog(items['runs.json'])), 'cycles', len(items), 'files', path.stat().st_size, 'bytes')
@@ -278,39 +284,157 @@ def output(key, value):
         print(f'{key}={json.dumps(value,separators=(",",":")) if not isinstance(value,str) else value}', file=f)
 
 
-def targets(current, previous):
-    last = checked_run(max(set(current) | set(previous)))
-    return [stamp(last - i * STEP) for i in range(COUNT)]
+def site_size(index):
+    return len(serialize(index)) + sum(entry['bytes'] for entry in index['files'].values())
+
+
+def estimates(start):
+    # Used only to bound upstream work. Admission uses exact bytes, including
+    # the inventory, the current forecast, shared files and tar alignment.
+    long = start.hour % 12 == 0
+    return {'msm': 94_000_000 if long else 48_000_000,
+            'gsm': 3_130_000 if long else 1_590_000,
+            'gfs': 76_000_000,
+            'ecmwf': 158_000_000 if long else 110_000_000}[KEY]
+
+
+def backfill(previous, index, bulk):
+    size = site_size(index)
+    if size > TARGET or index.get('atCapacity') and not bulk:
+        return []
+    used = archive_size([len(serialize(index)), *(i['bytes'] for i in index['files'].values())])
+    start = checked_run(max(previous))
+    planned = []
+    cap = (COUNT if KEY == 'gsm' else 14) if bulk else (4 if KEY == 'gsm' else 1)
+    for step in range(1, COUNT):
+        dt = start - step * STEP
+        if datetime.now(timezone.utc) - dt > WINDOW:
+            break
+        run = stamp(dt)
+        if run in previous:
+            continue
+        estimate = estimates(dt)
+        # One shorter run may fit after a longer one was too large.
+        if used + estimate * .95 >= LIMIT:
+            continue
+        planned.append(run)
+        size += estimate
+        used += estimate + (100_000 if KEY == 'gsm' else 500_000)
+        if size > TARGET or len(planned) >= cap:
+            break
+    return planned
 
 
 def plan(fill):
     site, snapshot_id, index = snapshot()
     previous = entries(index, site)
     state = model_feed.inspect(KEY, reader(site, index))
-    wanted = targets({}, previous)
-    missing = [r for r in wanted if r not in previous]
-    changed = (site == VIEWER or state['changed'] or index['commit'] != os.environ['GITHUB_SHA'])
-    # Backfill cannot be a dependency of a new forecast.
-    gaps = [] if changed else missing if fill else missing[:1]
-    print('Latest', KEY, state['old']['run'], 'pending', state['pending'], 'missing', gaps)
-    output('gaps', gaps)
-    output('changed', bool(changed or gaps))
+    fresh = state['changed']
+    rollout = index['commit'] != os.environ['GITHUB_SHA']
+    bulk = fill or rollout and os.environ.get('GITHUB_EVENT_NAME') == 'push'
+    # Regular new forecasts never wait for a history job. A one-time import
+    # re-reads the newest source after the workers finish.
+    missing = backfill(previous, index, bulk) if bulk or not fresh else []
+    width = 10 if KEY == 'gsm' else 1
+    groups = [','.join(missing[i:i+width]) for i in range(0, len(missing), width)]
+    print('Latest', KEY, state['old']['run'], 'pending', state['pending'],
+          'history', len(previous), 'requested', len(missing))
+    output('gaps', groups)
+    output('changed', bool(fresh or rollout or missing))
     output('previous', snapshot_id)
 
 
 def seed_cycle(run, destination):
+    from tempfile import TemporaryDirectory
     from seed import prepare
     start = checked_run(run)
-    if datetime.now(timezone.utc) - start > timedelta(hours=60):
+    if datetime.now(timezone.utc) - start > WINDOW:
         raise ValueError('Outside initialization window')
-    path = destination / start.strftime('%Y%m%d%H')
-    path.mkdir(parents=True)
-    prepare(KEY, run, path)
-    row, assets = verified(run, path)
-    expected = {k for k in assets if k.endswith('.bin')} | {f'prepared-{KEY}.json', f'columns-{KEY}.json'}
-    if set(p.name for p in path.iterdir()) != expected:
-        raise ValueError('Unlisted file')
+    destination.mkdir(parents=True, exist_ok=True)
+    # Never expose a partial directory to another worker or to the uploader.
+    with TemporaryDirectory(dir=destination.parent) as tmp:
+        path = Path(tmp) / 'cycle'
+        path.mkdir()
+        try:
+            prepare(KEY, run, path)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
+            print('Missing source for', KEY, run, type(err).__name__)
+            return False
+        row, assets = verified(run, path)
+        expected = {k for k in assets if k.endswith('.bin')} | {f'prepared-{KEY}.json', f'columns-{KEY}.json'}
+        if set(p.name for p in path.iterdir()) != expected:
+            raise ValueError('Unlisted file')
+        path.rename(destination / start.strftime('%Y%m%d%H'))
     print('Verified history', KEY, row['run'], len(assets))
+    return True
+
+
+def seed_group(group, destination):
+    runs = group.split(',')
+    if len(runs) > (10 if KEY == 'gsm' else 1) or len(set(runs)) != len(runs):
+        raise ValueError('Invalid history batch')
+    done = sum(seed_cycle(run, destination) for run in runs)
+    output('prepared', bool(done))
+    print('Verified cycles', done, 'of', len(runs))
+
+
+def previous_aliases(active, row, files):
+    maps = f'prepared-{KEY}.json'
+    active[f'prepared-{KEY}-previous.json'] = files['prepared-' + row['maps'] + '.json']
+    active[f'columns-{KEY}-previous.json'] = files['columns-' + row['columns'] + '.json']
+    inventory = prepared_json(active[maps])
+    inventory['previousRun'] = row['run']
+    active[maps] = serialize(inventory)
+
+
+class Budget:
+    """Count each unique file once and predict the exact packed size in linear time."""
+
+    def __init__(self, active):
+        self.sizes = {}
+        self.total = self.blocks = 0
+        self.inventory = len(serialize(dict(version=1, key=KEY, commit='0'*40, files={}, atCapacity=0))) - 1
+        self.catalog = len(serialize(dict(version=1, key=KEY, runs=[])))
+        self.count = 0
+        self.add('index.html', (ROOT / 'index.html').stat().st_size)
+        for name, raw in active.items():
+            self.add('data/' + name, len(raw))
+
+    def add(self, name, length):
+        self.sizes[name] = length
+        self.total += length
+        self.blocks += 1 + (length + 511) // 512
+        self.inventory += record_length(name, length)
+
+    def accept(self, row, assets):
+        new = {}
+        for name, raw in assets.items():
+            path = 'data/' + name
+            if path in self.sizes:
+                if self.sizes[path] != len(raw):
+                    raise ValueError('Conflicting object length')
+            else:
+                new[path] = len(raw)
+        catalog_bytes = self.catalog + len(serialize(row)) - (not self.count)
+        inventory = self.inventory + record_length('runs.json', catalog_bytes)
+        inventory += sum(record_length(n, size) for n, size in new.items())
+        extra = list(new.values()) + [catalog_bytes, inventory]
+        blocks = self.blocks + 4 + sum(1 + (n + 511) // 512 for n in extra)
+        archive = ((blocks + 19) // 20) * 10240
+        if archive >= LIMIT or inventory > INVENTORY_LIMIT or catalog_bytes > CATALOG_LIMIT:
+            return False
+        self.public_bytes = self.total + sum(extra)
+        self.archive_bytes = archive
+        for path, n in new.items():
+            self.add(path, n)
+        self.catalog = catalog_bytes
+        self.count += 1
+        return True
+
+
+def record_length(path, size):
+    # Size of one entry and its separating comma. Hashes have fixed width.
+    return len(serialize({path: dict(bytes=size, sha256='0'*64)})) - 2
 
 
 def build(work):
@@ -338,13 +462,26 @@ def build(work):
     entries_out, files = {}, {}
     staged = work / 'stage'
     staged.mkdir()
-    wanted = targets(current, previous)
-    # Retain the last working observation across holes until backfill succeeds.
-    for stamp_text in dict.fromkeys([*wanted, *previous]):
-        if len(entries_out) == COUNT:
+    # Keep the newest eligible cycles first. A large older cycle may be
+    # skipped if a still older, shorter initialization can fit instead.
+    seeds = {}
+    folder = work / 'seed'
+    if folder.is_dir():
+        for child in folder.iterdir():
+            if not re.fullmatch('[0-9]{10}', child.name) or child.is_symlink() or not child.is_dir():
+                raise ValueError('Unexpected imported cycle')
+            dt = datetime.strptime(child.name, '%Y%m%d%H').replace(tzinfo=timezone.utc)
+            seeds[stamp(dt)] = child
+    if seeds and max(seeds) >= max(previous):
+        raise ValueError('Backfill cannot advance the live forecast')
+
+    budget = None
+    limited = False
+    for stamp_text in sorted(set(current) | set(previous) | set(seeds), reverse=True):
+        if len(entries_out) == COUNT or budget and budget.public_bytes > TARGET:
             break
         name = checked_run(stamp_text).strftime('%Y%m%d%H')
-        source, cache = work / 'seed' / name, store / name
+        cache = store / name
         if stamp_text in current:
             source = target
         elif stamp_text in previous:
@@ -353,9 +490,20 @@ def build(work):
             cache.mkdir(parents=True, exist_ok=True)
             restore(stamp_text, previous[stamp_text], cache)
             source = cache
-        elif not source.is_dir():
-            continue
+        else:
+            source = seeds[stamp_text]
         row, assets = verified(stamp_text, source)
+        if budget is None:
+            if not complete:
+                if stamp_text >= run:
+                    raise ValueError('Partial cycle would replace completed forecast')
+                previous_aliases(active, row, assets)
+            budget = Budget(active)
+        if not budget.accept(row, assets):
+            if not entries_out:
+                raise ValueError('The latest verified forecast cannot fit')
+            limited = True
+            continue
         entries_out[stamp_text] = row
         files.update(assets)
         out = staged / name
@@ -365,23 +513,16 @@ def build(work):
         for path, raw in assets.items():
             if path.endswith('.bin'):
                 (out / path).write_bytes(raw)
-    if not entries_out or max(entries_out) < max(previous) or len(entries_out) < len(previous):
-        raise ValueError('Publication would lose verified history')
-    if not complete:
-        prior = max(entries_out)
-        if prior >= run:
-            raise ValueError('Partial cycle would replace completed forecast')
-        row = entries_out[prior]
-        # Alias the verified history indexes only. No second set of grids.
-        active[f'prepared-{KEY}-previous.json'] = files['prepared-' + row['maps'] + '.json']
-        active[f'columns-{KEY}-previous.json'] = files['columns-' + row['columns'] + '.json']
-        inventory = prepared_json(active[maps])
-        inventory['previousRun'] = prior
-        active[maps] = serialize(inventory)
-    items = package_data(entries_out, files, active, os.environ['GITHUB_SHA'])
+    if not entries_out or max(entries_out) < max(previous):
+        raise ValueError('Publication would lose the last completed cycle')
+    items = package_data(entries_out, files, active, os.environ['GITHUB_SHA'], limited)
+    if (budget.public_bytes != sum(len(x) for x in items.values()) or
+            budget.archive_bytes != archive_size(map(len, items.values()))):
+        raise ValueError('Unexpected deployment footprint')
+    print('Site bytes', budget.public_bytes, 'archive', budget.archive_bytes, 'retained', len(entries_out))
     next_id = digest(items['release.json'])
     output('more', more)
-    if next_id == snapshot_id and phase == 'finish':
+    if next_id == snapshot_id and not more:
         print('No additional verified times')
         return
     pack(work / 'artifact.tar', items)
@@ -390,7 +531,7 @@ def build(work):
     for name, raw in active.items():
         (current_cache / name).write_bytes(raw)
     output('snapshot', next_id)
-    print('Published selection', list(entries_out), 'active', run, 'more', more)
+    print('Published selection', (max(entries_out), min(entries_out)), 'active', run, 'more', more)
 
 
 if __name__ == '__main__':
@@ -399,7 +540,7 @@ if __name__ == '__main__':
     if command == 'plan':
         plan(os.environ.get('FILL') == 'true')
     elif command == 'seed':
-        seed_cycle(sys.argv[2], work / 'seed')
+        seed_group(sys.argv[2], work / 'seed')
     elif command == 'build':
         work.mkdir(exist_ok=True)
         build(work)

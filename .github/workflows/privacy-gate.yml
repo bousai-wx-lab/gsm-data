@@ -8,7 +8,7 @@ on:
     inputs:
       fill:
         type: boolean
-        description: Prepare missing forecast cycles in the last day
+        description: Fill verified history up to the site capacity target
         default: false
       safety_failure_test:
         type: boolean
@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: bousai-wx-lab/weather-model-viewer
-          ref: 9e2988097ff812f93080ff549096c0fcdaca8d8b
+          ref: 7fb621d66936c87285319ec52d18a436f83b57fc
           path: viewer
           fetch-depth: 0
           persist-credentials: false
@@ -70,7 +70,7 @@ jobs:
     if: needs.plan.outputs.gaps != '[]'
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 8
       matrix:
         cycle: ${{ fromJSON(needs.plan.outputs.gaps) }}
     permissions:
@@ -85,7 +85,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: bousai-wx-lab/weather-model-viewer
-          ref: 9e2988097ff812f93080ff549096c0fcdaca8d8b
+          ref: 7fb621d66936c87285319ec52d18a436f83b57fc
           path: viewer
           fetch-depth: 0
           persist-credentials: false
@@ -97,6 +97,7 @@ jobs:
           python3.12 -m venv "$RUNNER_TEMP/env"
           "$RUNNER_TEMP/env/bin/python" -m pip --disable-pip-version-check --no-cache-dir install --require-hashes --no-deps --only-binary=:all: -r viewer/scripts/requirements.txt >/dev/null
       - name: Prepare missing forecast
+        id: seed
         working-directory: viewer
         env:
           CYCLE: ${{ matrix.cycle }}
@@ -106,6 +107,7 @@ jobs:
           fi
           "$RUNNER_TEMP/env/bin/python" -B ../scripts/roll.py seed "$CYCLE"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: steps.seed.outputs.prepared == 'true'
         with:
           name: history-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/weather/seed/
@@ -135,7 +137,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: bousai-wx-lab/weather-model-viewer
-          ref: 9e2988097ff812f93080ff549096c0fcdaca8d8b
+          ref: 7fb621d66936c87285319ec52d18a436f83b57fc
           path: viewer
           fetch-depth: 0
           persist-credentials: false
@@ -239,7 +241,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: bousai-wx-lab/weather-model-viewer
-          ref: 9e2988097ff812f93080ff549096c0fcdaca8d8b
+          ref: 7fb621d66936c87285319ec52d18a436f83b57fc
           path: viewer
           fetch-depth: 0
           persist-credentials: false

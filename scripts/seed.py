@@ -10,7 +10,8 @@ from tempfile import TemporaryDirectory
 
 import ifs_upper
 import point_blocks
-from forecast import MODELS, SOURCE, instant, stamp, upper_hours
+from forecast import (ARCHIVE, MODELS, SOURCE, UPPER, instant, jma_filename, stamp,
+                      surface_fields, upper_fields, upper_hours)
 from package_pages import prepared_json, prepared_times
 from update_maps import DATASETS, fetch, fully_prepared, maps_complete, paired_times
 
@@ -22,6 +23,21 @@ def _plan(key, run):
             or start > datetime.now(timezone.utc)):
         raise ValueError('Invalid initialization')
     times = prepared_times(key, start)
+    if key == 'gsm':
+        # Historical data_run has one file per variable and no completed flag.
+        # Require every native forecast time and input before reading the grids.
+        url = f'{ARCHIVE}/{MODELS[key][0]}/{start:%Y/%m/%d/%H00Z}/meta.json'
+        item = json.loads(fetch(url, 150_000))
+        required = {name for name, *_ in surface_fields(key).values() if name}
+        required.add('precipitation')
+        required.update(f'{name}_{level}hPa' for level in UPPER[key][3]
+                        for name, *_ in upper_fields(level).values())
+        if (instant(item['reference_time']) != start or item.get('completed', True) is not True
+                or [instant(t) for t in item['valid_times']] != [instant(t) for t in times]
+                or not required.issubset(item['variables'])):
+            raise ValueError('Incomplete GSM archive')
+        cells = point_blocks.point_cells(point_blocks.grid_for(key, True))
+        return dict(run=run, times=times, complete=True, gsmCells=cells)
     metadata = []
     for domain in DATASETS[key]:
         url = f'{SOURCE}/{domain}/{start:%Y/%m/%d/%H00Z}/meta.json'
@@ -64,6 +80,8 @@ def _build(key, plan, work):
         columns = job.result() if job else None
 
     payload = {}
+    if key == 'gsm' and not (work / jma_filename(key, start)).is_file():
+        raise ValueError('Missing regional GSM samples')
     if key in MODELS:
         # The JMA reader only needs the native upper timeline for this selection.
         frames = [{'end': model['times'][hour // MODELS[key][1]]}
